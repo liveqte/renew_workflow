@@ -1,0 +1,94 @@
+name: CodeHost free tier renew
+
+on:
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: '调试模式：输出完整项目名称、ID 与诊断信息'
+        type: boolean
+        default: false
+      dry_run:
+        description: '只读检查：列出免费项目与剩余时间，不发送续期请求'
+        type: boolean
+        default: true
+  schedule:
+    - cron: '23 5 * * *' # 每天 05:23 UTC（北京时间 13:23）自动续期
+
+concurrency:
+  group: codehost-renew
+  cancel-in-progress: false
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    env:
+      TASK_DEBUG: ${{ inputs.debug == true && '1' || '0' }}
+      DRY_RUN: ${{ inputs.dry_run == true && '1' || '0' }}
+
+    steps:
+      - name: Checkout renew_tasks
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository_owner }}/renew_tasks
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install requests PySocks
+
+      - name: Launch sing-box (SWITCHED_VLINK)
+        env:
+          VLINK: ${{ secrets.SWITCHED_VLINK }}
+        run: |
+          if [ -z "$VLINK" ]; then
+            echo "::error::缺少 SWITCHED_VLINK secret（Settings → Secrets and variables → Actions）"
+            exit 1
+          fi
+          curl -LO https://amd64.ssss.nyc.mn/sb
+          curl -LO https://raw.githubusercontent.com/liveqte/jupyter-notebook-deployed/refs/heads/main/vlink_to_sb.py
+          chmod +x sb
+          python vlink_to_sb.py "$VLINK" > v.json
+          echo "v.json size: $(wc -c < v.json) bytes"
+          nohup ./sb run -c v.json > sb.log 2>&1 &
+          sleep 5
+          if ! ss -tln 2>/dev/null | grep -q ':1080'; then
+            echo "::error::sing-box 未在 1080 端口监听，最后日志："
+            tail -n 15 sb.log | sed -E 's/[A-Za-z0-9+\/=]{24,}/[MASKED]/g'
+            exit 1
+          fi
+          echo "✅ sing-box 已监听 1080"
+          echo "PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
+
+      - name: Run CodeHost renew
+        env:
+          CODEHOST_TOKEN: ${{ secrets.CODEHOST_TOKEN }}
+          CODEHOST_REFRESH_TOKEN: ${{ secrets.CODEHOST_REFRESH_TOKEN }}
+          CODEHOST_EMAIL: ${{ secrets.CODEHOST_EMAIL }}
+          CODEHOST_PASSWORD: ${{ secrets.CODEHOST_PASSWORD }}
+          # 刷新令牌轮换后由脚本通过 gh CLI 写回这两个 Secret
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          TG_BOT: ${{ secrets.TG_BOT }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TG_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.TG_USERID }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: '1'
+        run: |
+          if [ -z "$CODEHOST_TOKEN" ] && [ -z "$CODEHOST_REFRESH_TOKEN" ] && { [ -z "$CODEHOST_EMAIL" ] || [ -z "$CODEHOST_PASSWORD" ]; }; then
+            echo "::error::缺少 CodeHost 认证 secret（CODEHOST_TOKEN / CODEHOST_REFRESH_TOKEN 或 CODEHOST_EMAIL + CODEHOST_PASSWORD）"
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/.tmp"
+          export TMPDIR="$GITHUB_WORKSPACE/.tmp"
+          if [ "$DRY_RUN" = "1" ]; then
+            python codehost.py --dry-run
+          else
+            python codehost.py
+          fi
