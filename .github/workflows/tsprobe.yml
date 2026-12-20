@@ -35,70 +35,30 @@ jobs:
                   chromium_arg="--disable-blink-features=AutomationControlled,--no-sandbox,--disable-dev-shm-usage,--window-size=1920,1080") as sb:
               sb.uc_open_with_reconnect("https://accounts.noprofit.space/login", 10)
               time.sleep(10)
-              print("url", sb.get_current_url(), "title", sb.get_title())
-              print("screen", js(sb, "return [screen.width,screen.height,window.innerWidth,window.innerHeight,window.devicePixelRatio];"))
-              print("metrics", js(sb, "return [window.screenX,window.screenY,window.outerWidth,window.outerHeight,window.innerWidth,window.innerHeight,scrollX,scrollY];"))
-              js(sb, "window.__ev=[];['pointerdown','mousedown','mouseup','click'].forEach(function(t){document.addEventListener(t,function(e){window.__ev.push([t,e.clientX,e.clientY,e.isTrusted,e.target&&e.target.tagName,e.target&&(e.target.className||'')]);},true);});return 'ok';")
+              print("url", sb.get_current_url())
               rect = js(sb, "var e=document.querySelector('[class=\"cf-turnstile\"]'); if(!e) return null; var r=e.getBoundingClientRect(); return [r.x,r.y,r.width,r.height];")
               print("rect", rect, "tok0", toklen(sb))
-              sb.save_screenshot("shots/before.png")
-              try:
-                  sb.uc_gui_click_captcha()
-                  print("sb click returned")
-              except Exception as e:
-                  print("sb click err", type(e).__name__, str(e)[:200])
-              time.sleep(0.8)
-              print("events1", js(sb, "return window.__ev;"))
-              print("active1", js(sb, "return [document.hasFocus(),document.activeElement&&document.activeElement.tagName,document.activeElement&&document.activeElement.id];"))
-              for i in range(4):
-                  time.sleep(1.5)
-                  t = toklen(sb)
-                  print("after_sb", i, "tok", t)
-                  if t and t > 0:
-                      break
-              sb.save_screenshot("shots/after_sb.png")
-
-              m = js(sb, "return [window.screenX,window.screenY,window.outerWidth,window.outerHeight,window.innerWidth,window.innerHeight];")
-              sx = m[0] + rect[0] + 20.5
-              sy = m[1] + (m[3] - m[5]) + rect[1] + 33
-              import pyautogui
-              print("direct pyautogui click", sx, sy)
-              pyautogui.moveTo(sx, sy, 0.3)
-              pyautogui.click()
-              time.sleep(0.8)
-              print("events2", js(sb, "return window.__ev;"))
-              for i in range(5):
-                  time.sleep(1.5)
-                  t = toklen(sb)
-                  print("after_direct", i, "tok", t)
-                  if t and t > 0:
-                      print("GOT token len", t)
-                      break
-              sb.save_screenshot("shots/after_direct.png")
-              print("body_text", js(sb, "return document.body.innerText.replace(/\\s+/g,' ').slice(0,900);"))
-          PY
-
-      - name: Dummy login POST
-        env:
-          PYTHONIOENCODING: utf-8
-        run: |
-          python - <<'PY'
-          import re
-          import requests
-          s = requests.Session()
-          s.headers["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"
-          r = s.get("https://accounts.zaleris.com/login", timeout=30)
-          m = re.search(r'name="_token" value="([^"]+)"', r.text)
-          print("login get", r.status_code, "csrf", bool(m))
-          r2 = s.post("https://accounts.zaleris.com/login",
-                      data={"_token": m.group(1), "login": "dummy_test_user_xyz",
-                            "password": "dummy_test_pass_xyz", "remember": "1", "legal_acceptance": "1"},
-                      headers={"Referer": "https://accounts.zaleris.com/login"}, timeout=30, allow_redirects=True)
-          print("login post", r2.status_code, r2.url, len(r2.text))
-          txt = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", r2.text)
-          txt = re.sub(r"<[^>]+>", " ", txt)
-          txt = re.sub(r"\s+", " ", txt)
-          print(txt[:1000])
+              sb.save_screenshot("shots/cdp_before.png")
+              if rect:
+                  x = rect[0] + 20.5
+                  y = rect[1] + 33
+                  print("cdp click", x, y)
+                  for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
+                      sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                          "type": typ, "x": x, "y": y, "button": "left",
+                          "clickCount": 0 if typ == "mouseMoved" else 1,
+                          "buttons": 1 if typ == "mousePressed" else 0,
+                          "pointerType": "mouse",
+                      })
+                      time.sleep(0.06)
+                  for i in range(6):
+                      time.sleep(1.5)
+                      t = toklen(sb)
+                      print("after_cdp", i, "tok", t)
+                      if t and t > 0:
+                          print("GOT token len", t)
+                          break
+              sb.save_screenshot("shots/cdp_after.png")
           PY
 
       - if: always()
