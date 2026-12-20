@@ -33,8 +33,6 @@ jobs:
           import requests
 
           BASE_CV = "https://accounts.zaleris.cv"
-          BASE_COM = "https://accounts.zaleris.com"
-          PANEL = "https://panel.plugged.host"
 
           def san(u):
               if not u:
@@ -42,34 +40,34 @@ jobs:
               p = urlsplit(u)
               return urlunsplit((p.scheme, p.netloc, p.path, "", ""))
 
+          def visible(html):
+              t = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", html)
+              t = re.sub(r"<[^>]+>", " ", t)
+              t = re.sub(r"\s+", " ", t).strip()
+              for sec in (login, pwd):
+                  if sec and len(sec) >= 2:
+                      t = t.replace(sec, "***")
+              return t
+
           login = os.environ.get("NOPROFIT_LOGIN", "")
           pwd = os.environ.get("NOPROFIT_PASSWORD", "")
-          print("creds set", bool(login), bool(pwd))
-
           s = requests.Session()
           s.headers["User-Agent"] = (
               "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
           )
           r = s.get(BASE_CV + "/login", timeout=30)
-          print("cv login page", r.status_code, len(r.text))
-          m = re.search(r'name="_token" value="([^"]+)"', r.text)
-          print("csrf found", bool(m))
-          csrf = m.group(1)
-
+          csrf = re.search(r'name="_token" value="([^"]+)"', r.text).group(1)
           ch = s.get(BASE_CV + "/captcha/challenge",
                      headers={"Accept": "application/json"}, timeout=30).json()
-          print("challenge", ch.get("algorithm"), ch.get("maxnumber"))
           target = str(ch.get("challenge", "")).lower()
           salt = str(ch.get("salt", ""))
           maxn = int(ch.get("maxnumber") or 0)
-          t0 = time.time()
           number = None
           for n in range(maxn + 1):
               if hashlib.sha256((salt + str(n)).encode()).hexdigest() == target:
                   number = n
                   break
-          print("pow solved", number is not None, "secs", round(time.time() - t0, 2))
           payload = {
               "algorithm": ch.get("algorithm"),
               "challenge": ch.get("challenge"),
@@ -80,7 +78,6 @@ jobs:
           altcha = base64.b64encode(
               json.dumps(payload, separators=(",", ":")).encode()
           ).decode()
-
           r2 = s.post(
               BASE_CV + "/login",
               data={
@@ -95,67 +92,15 @@ jobs:
               timeout=30,
               allow_redirects=False,
           )
-          print("cv login post", r2.status_code, san(r2.headers.get("Location", "")))
-          low = r2.text.lower()
-          print("post flags",
-                "security_failed=" + str("security check failed" in low),
-                "cred_bad=" + str("do not match" in low or "credentials" in low),
-                "throttle=" + str("too many" in low),
-                "turnstile=" + str("turnstile" in low))
-          if r2.status_code in (301, 302, 303, 307, 308):
-              loc = r2.headers.get("Location", "")
-              if loc.startswith("/"):
-                  loc = BASE_CV + loc
-              r3 = s.get(loc, timeout=30)
-              print("cv after login", r3.status_code, san(r3.url), len(r3.text),
-                    "marker", ("stat-v num" in r3.text or "Your tokens" in r3.text))
-
+          print("cv login post", r2.status_code, san(r2.headers.get("Location", "")),
+                "len", len(r2.text))
+          if r2.text:
+              print("post visible", visible(r2.text)[:900])
+          loc = r2.headers.get("Location", "")
+          if loc:
+              url = BASE_CV + loc if loc.startswith("/") else loc
+              r3 = s.get(url, timeout=30)
+              print("next", r3.status_code, san(r3.url))
+              print("next visible", visible(r3.text)[:1200])
           print("cookies", sorted({(c.name, c.domain) for c in s.cookies}))
-
-          r = s.get(BASE_CV + "/tokens", timeout=30)
-          print("cv tokens", r.status_code, san(r.url),
-                "logged", ("stat-v num" in r.text or "Your tokens" in r.text))
-
-          s2 = requests.Session()
-          s2.headers.update(s.headers)
-          for c in s.cookies:
-              s2.cookies.set(c.name, c.value)
-          r = s2.get(BASE_COM + "/tokens", timeout=30)
-          print("com tokens with cv cookie", r.status_code, san(r.url),
-                "logged", ("stat-v num" in r.text or "Your tokens" in r.text))
-          r = s2.get(BASE_COM + "/plans", timeout=30)
-          print("com plans with cv cookie", r.status_code, san(r.url), len(r.text),
-                "has_purchase", ("data-purchase" in r.text))
-          r = s.get(BASE_CV + "/plans", timeout=30)
-          print("cv plans", r.status_code, san(r.url), len(r.text),
-                "has_purchase", ("data-purchase" in r.text))
-
-          try:
-              r = s.get(BASE_CV + "/sso",
-                        params={"client": "plugged-host-calagopus",
-                                "return_to": PANEL + "/api/auth/noprofit/callback"},
-                        timeout=30, allow_redirects=False)
-              print("cv sso", r.status_code, san(r.headers.get("Location", "")))
-          except Exception as e:
-              print("cv sso err", type(e).__name__)
-
-          sp = requests.Session()
-          sp.headers.update(s.headers)
-          sp.headers["Accept"] = "application/json"
-          for c in s2.cookies:
-              sp.cookies.set(c.name, c.value)
-          url = PANEL + "/api/auth/noprofit/redirect"
-          try:
-              for hop in range(8):
-                  r = sp.get(url, timeout=25, allow_redirects=False)
-                  print("sso hop", hop, r.status_code, san(r.headers.get("Location", "")))
-                  if r.status_code not in (301, 302, 303, 307, 308):
-                      break
-                  loc = r.headers.get("Location", "")
-                  url = loc if loc.startswith("http") else (
-                      PANEL + loc if loc.startswith("/") else loc)
-              print("panel cookies", sorted({(c.name, c.domain) for c in sp.cookies
-                                            if "plugged" in (c.domain or "")}))
-          except Exception as e:
-              print("sso err", type(e).__name__)
           PY
