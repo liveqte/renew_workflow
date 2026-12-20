@@ -1,0 +1,62 @@
+name: tsprobe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: pip install seleniumbase
+
+      - name: Probe
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: '1'
+        run: |
+          mkdir -p shots
+          python - <<'PY'
+          import time
+          from seleniumbase import SB
+
+          def js(sb, s):
+              return sb.execute_script(s)
+
+          with SB(uc=True, xvfb=True, headed=True, incognito=True, headless=False,
+                  chromium_arg="--disable-blink-features=AutomationControlled,--no-sandbox,--disable-dev-shm-usage,--window-size=1920,1080") as sb:
+              sb.uc_open_with_reconnect("https://accounts.noprofit.space/login", 10)
+              time.sleep(10)
+              print("url", sb.get_current_url(), "title", sb.get_title())
+              print("screen", js(sb, "return [screen.width,screen.height,window.innerWidth,window.innerHeight,window.devicePixelRatio];"))
+              print("window_rect", sb.get_window_rect())
+              print("rect", js(sb, "var e=document.querySelector('[class=\"cf-turnstile\"]'); if(!e) return null; var r=e.getBoundingClientRect(); return [r.x,r.y,r.width,r.height];"))
+              print("token0", js(sb, "var e=document.querySelector('input[name=cf-turnstile-response]'); return e?e.value.length:-1;"))
+              sb.save_screenshot("shots/before.png")
+              try:
+                  sb.uc_gui_click_captcha()
+                  print("click returned")
+              except Exception as e:
+                  print("click err", type(e).__name__, str(e)[:200])
+              for i in range(6):
+                  time.sleep(2)
+                  tok = js(sb, "var e=document.querySelector('input[name=cf-turnstile-response]'); return e?e.value.length:-1;")
+                  print("after", i, "tok", tok)
+                  if tok and tok > 0:
+                      break
+              sb.save_screenshot("shots/after_click.png")
+              print("widget_html", js(sb, "var e=document.querySelector('[class=\"cf-turnstile\"]'); return e?e.outerHTML.slice(0,1500):'none';"))
+              print("body_text", js(sb, "return document.body.innerText.replace(/\\s+/g,' ').slice(0,600);"))
+          PY
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsprobe-shots
+          path: shots
+          retention-days: 1
