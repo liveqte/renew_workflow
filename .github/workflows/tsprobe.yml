@@ -23,7 +23,6 @@ jobs:
           mkdir -p shots
           python - <<'PY'
           import time
-          import pyautogui
           from seleniumbase import SB
 
           def js(sb, s):
@@ -62,6 +61,7 @@ jobs:
               m = js(sb, "return [window.screenX,window.screenY,window.outerWidth,window.outerHeight,window.innerWidth,window.innerHeight];")
               sx = m[0] + rect[0] + 20.5
               sy = m[1] + (m[3] - m[5]) + rect[1] + 33
+              import pyautogui
               print("direct pyautogui click", sx, sy)
               pyautogui.moveTo(sx, sy, 0.3)
               pyautogui.click()
