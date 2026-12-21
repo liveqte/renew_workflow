@@ -1,0 +1,183 @@
+name: cprobe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout renew_tasks
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository_owner }}/renew_tasks
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install python package
+        run: |
+          python -m pip install --upgrade pip
+          pip install seleniumbase loguru pysocks
+
+      - name: Probe Cuty page
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: '1'
+          NOPROFIT_LOGIN: ${{ secrets.NOPROFIT_LOGIN }}
+          NOPROFIT_PASSWORD: ${{ secrets.NOPROFIT_PASSWORD }}
+        run: |
+          mkdir -p shots
+          python - <<'PY'
+          import importlib.util
+          import json
+          import time
+
+          spec = importlib.util.spec_from_file_location("plugged_sb", "plugged-sb.py")
+          m = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(m)
+
+          JS_INFO = r"""
+          function info(el) {
+            if (!el) return null;
+            var s = getComputedStyle(el), r = el.getBoundingClientRect();
+            return {tag: el.tagName, id: el.id, cls: String(el.className||'').slice(0,80),
+                    text: ((el.innerText||el.textContent||'').trim()).slice(0,100),
+                    disabled: !!(el.disabled || el.getAttribute('aria-disabled')==='true'),
+                    visible: s.display!=='none' && s.visibility!=='hidden' && r.width>0 && r.height>0,
+                    rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]};
+          }
+          var out = {};
+          out.submit = info(document.querySelector('#submit-button'));
+          out.freeForm = !!document.querySelector('#free-submit-form');
+          out.buttons = [];
+          var bs = document.querySelectorAll('button');
+          for (var i=0;i<bs.length && i<12;i++) out.buttons.push(info(bs[i]));
+          out.turnstile = [];
+          var ts = document.querySelectorAll('.cf-turnstile, [class*="cf-turnstile"], #challenge-stage, #captchaShortlink, #invisibleCaptchaShortlink');
+          for (var i=0;i<ts.length;i++) out.turnstile.push(info(ts[i]));
+          out.iframes = [];
+          var fs = document.querySelectorAll('iframe');
+          for (var i=0;i<fs.length && i<10;i++) {
+            var f=fs[i], r=f.getBoundingClientRect(), s=getComputedStyle(f);
+            var src=''; try { var u=new URL(f.src); src=u.host+u.pathname.slice(0,40); } catch(e) {}
+            out.iframes.push({src:src, rect:[Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)],
+                              visible: s.display!=='none'&&s.visibility!=='hidden'&&r.width>0&&r.height>0});
+          }
+          out.respInputs = [];
+          var ins = document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
+          for (var i=0;i<ins.length;i++) out.respInputs.push({name: ins[i].name, len: (ins[i].value||'').length,
+              type: ins[i].type, id: ins[i].id, cls: String(ins[i].className||'')});
+          out.hasTurnstileObj = !!(window.turnstile);
+          try { out.tsRespLen = window.turnstile && window.turnstile.getResponse ? String(window.turnstile.getResponse()||'').length : -1; } catch(e) { out.tsRespLen = -2; }
+          out.forms = [];
+          var forms = document.querySelectorAll('form');
+          for (var i=0;i<forms.length && i<6;i++) {
+            var f = forms[i];
+            var fields = [];
+            var els = f.querySelectorAll('input,textarea,select');
+            for (var j=0;j<els.length && j<20;j++) {
+              var e=els[j]; var t=(e.type||e.tagName).toLowerCase();
+              fields.push(t+':'+(e.name||'')+(t==='hidden'?(':len='+String(e.value||'').length):''));
+            }
+            out.forms.push({id:f.id, action:String(f.action||'').slice(0,120), method:f.method, fields:fields});
+          }
+          out.bodyText = (document.body.innerText||'').replace(/\s+/g,' ').slice(0,600);
+          return out;
+          """
+
+          def dump(sb, tag):
+              try:
+                  info = sb.execute_script(JS_INFO)
+              except Exception as e:
+                  info = {"err": f"{type(e).__name__}: {str(e)[:100]}"}
+              try:
+                  cur = m.sanitize_url(sb.get_current_url() or "")
+              except Exception:
+                  cur = ""
+              try:
+                  ttl = (sb.get_title() or "")[:80]
+              except Exception:
+                  ttl = ""
+              print("DUMP", tag, "url", cur, "title", ttl, "info", json.dumps(info, ensure_ascii=False), flush=True)
+              return info
+
+          cookies, login_sb, ctx = m.noprofit_login_session()
+          zaleris = m.extract_zaleris_cookies(cookies)
+          m.close_login_ctx(ctx)
+          print("login cookies", [c["name"] for c in zaleris], flush=True)
+
+          with m.SB(**m.uc_context()) as sb:
+              m.inject_zaleris_cookies(sb, zaleris)
+              started = m.click_earn_provider_in_browser(sb, "cuty")
+              print("cuty started", started, flush=True)
+              for step in range(14):
+                  info = dump(sb, f"step{step}_a")
+                  sb.save_screenshot(f"shots/cuty_{step:02d}_a.png")
+                  sub = (info or {}).get("submit") or {}
+                  txt = str(sub.get("text") or "").lower()
+                  if step == 0 and sub.get("visible") and not sub.get("disabled"):
+                      print("click submit-button (step0)", flush=True)
+                      m._click_element_selector(sb, "button#submit-button")
+                      time.sleep(5)
+                      dump(sb, "step0_b")
+                      sb.save_screenshot("shots/cuty_00_b.png")
+                      continue
+                  if step == 1:
+                      print("wait 6s to see auto turnstile", flush=True)
+                      time.sleep(6)
+                      dump(sb, "step1_b")
+                      sb.save_screenshot("shots/cuty_01_b.png")
+                      continue
+                  if step == 2:
+                      print("cdp_click_turnstile ret", m.cdp_click_turnstile(sb), flush=True)
+                      time.sleep(5)
+                      dump(sb, "step2_b")
+                      sb.save_screenshot("shots/cuty_02_b.png")
+                      continue
+                  if step == 3:
+                      print("try click submit-button while robot pending", flush=True)
+                      m._click_element_selector(sb, "button#submit-button")
+                      time.sleep(5)
+                      dump(sb, "step3_b")
+                      sb.save_screenshot("shots/cuty_03_b.png")
+                      continue
+                  if step == 4:
+                      print("try Selenium click on turnstile container", flush=True)
+                      try:
+                          els = sb.find_elements(".cf-turnstile")
+                          print("cf-turnstile els", len(els), flush=True)
+                          for el in els[:2]:
+                              print("el", el.tag_name, el.is_displayed(), el.size, flush=True)
+                              try:
+                                  el.click()
+                                  print("selenium clicked", flush=True)
+                              except Exception as e:
+                                  print("selenium click err", type(e).__name__, str(e)[:120], flush=True)
+                      except Exception as e:
+                          print("find turnstile err", type(e).__name__, str(e)[:120], flush=True)
+                      time.sleep(5)
+                      dump(sb, "step4_b")
+                      sb.save_screenshot("shots/cuty_04_b.png")
+                      continue
+                  if "robot" not in txt and sub.get("visible") and not sub.get("disabled"):
+                      print("click submit-button (normal)", flush=True)
+                      m._click_element_selector(sb, "button#submit-button")
+                      time.sleep(5)
+                      dump(sb, f"step{step}_b")
+                      sb.save_screenshot(f"shots/cuty_{step:02d}_b.png")
+                      continue
+                  time.sleep(3)
+          PY
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cprobe-shots
+          path: shots
+          retention-days: 1
