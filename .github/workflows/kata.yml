@@ -76,7 +76,10 @@ jobs:
   auto_renew_katabump:
     needs: pre-check
     if: needs.pre-check.outputs.should_skip != 'true'
-    runs-on: ubuntu-latest
+    # 使用 Windows runner 直连：Turnstile 在 Linux/Xvfb 环境会被拒绝
+    # （Verification failed），Windows 桌面环境下 CDP 点击可稳定拿到 token。
+    runs-on: windows-latest
+    timeout-minutes: 20
     permissions:
       contents: write
       actions: write
@@ -91,39 +94,25 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装系统依赖和python依赖
+      - name: 🛠️ 安装 python 依赖
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
+          python -m pip install --upgrade pip
           pip install seleniumbase requests
-          seleniumbase install chromedriver
-
-      - name: Launch sing-box if VLINK set
-        env:
-          VLINK: ${{ secrets.KATA_LINK }}
-        if: ${{ env.VLINK != '' }}
-        run: |
-          curl -LO https://amd64.ssss.nyc.mn/sb
-          curl -LO https://raw.githubusercontent.com/liveqte/jupyter-notebook-deployed/refs/heads/main/vlink_to_sb.py
-          chmod +x sb
-          python vlink_to_sb.py $VLINK > v.json
-          nohup ./sb run -c v.json > /dev/null 2>&1 &
-          sleep 3
 
       - name: 🚀 运行续期脚本
+        shell: bash
         env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: '1'
           KATABUMP_EMAIL: ${{ secrets.KATABUMP_EMAIL }}
           KATABUMP_PASSWORD: ${{ secrets.KATABUMP_PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_USERID }}
-          PROXY_SERVER: socks5://127.0.0.1:1080
-          IS_PROXY: true
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           mkdir -p artifacts
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
-            python3 katabump.py
+          python katabump.py
 
       - name: 📸 上传调试产物
         if: always()
