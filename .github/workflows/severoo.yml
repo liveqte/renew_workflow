@@ -8,7 +8,8 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: '17 * * * *'
+    # 领取冷却为 1 小时且按实际领取时间计算，15 分钟一次可避免整点漂移后漏领
+    - cron: '*/15 * * * *'
 
 # 避免定时任务与手动触发同时运行
 concurrency:
