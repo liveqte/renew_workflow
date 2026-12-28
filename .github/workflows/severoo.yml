@@ -46,7 +46,8 @@ jobs:
       - name: Check proxy link
         id: proxy
         env:
-          VLINK: ${{ secrets.SEVEROO_VLINK }}
+          # 优先专用节点；没有则复用 switched 的干净节点（直连/GitHub runner IP 会被识别为 VPN/代理）
+          VLINK: ${{ secrets.SEVEROO_VLINK || secrets.SWITCHED_VLINK }}
         run: |
           if [ -n "$VLINK" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
@@ -57,7 +58,7 @@ jobs:
       - name: Launch sing-box if VLINK set
         if: ${{ steps.proxy.outputs.enabled == 'true' }}
         env:
-          VLINK: ${{ secrets.SEVEROO_VLINK }}
+          VLINK: ${{ secrets.SEVEROO_VLINK || secrets.SWITCHED_VLINK }}
         run: |
           curl -LO https://amd64.ssss.nyc.mn/sb
           curl -LO https://raw.githubusercontent.com/liveqte/jupyter-notebook-deployed/refs/heads/main/vlink_to_sb.py
