@@ -1,0 +1,109 @@
+name: Severoo keep
+
+on:
+  workflow_dispatch: # 允许在 Actions 页面手动触发；勾选 debug 才上传运行信息
+    inputs:
+      debug:
+        description: '调试模式：上传运行信息工件并输出完整诊断'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 * * * *'
+
+# 避免定时任务与手动触发同时运行
+concurrency:
+  group: severoo-keep
+  cancel-in-progress: false
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    env:
+      TASK_DEBUG: ${{ inputs.debug == true && '1' || '0' }}
+
+    steps:
+      - name: Checkout renew_tasks
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository_owner }}/renew_tasks
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests pysocks
+
+      - name: Check proxy link
+        id: proxy
+        env:
+          VLINK: ${{ secrets.SEVEROO_VLINK }}
+        run: |
+          if [ -n "$VLINK" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Launch sing-box if VLINK set
+        if: ${{ steps.proxy.outputs.enabled == 'true' }}
+        env:
+          VLINK: ${{ secrets.SEVEROO_VLINK }}
+        run: |
+          curl -LO https://amd64.ssss.nyc.mn/sb
+          curl -LO https://raw.githubusercontent.com/liveqte/jupyter-notebook-deployed/refs/heads/main/vlink_to_sb.py
+          chmod +x sb
+          python vlink_to_sb.py "$VLINK" > v.json
+          echo "v.json size: $(wc -c < v.json) bytes"
+          nohup ./sb run -c v.json > sb.log 2>&1 &
+          sleep 5
+          if ! ss -tln 2>/dev/null | grep -q ':1080'; then
+            echo "::error::sing-box 未在 1080 端口监听，最后日志："
+            tail -n 15 sb.log | sed -E 's/[A-Za-z0-9+\/=]{24,}/[MASKED]/g'
+            exit 1
+          fi
+          echo "✅ sing-box 已监听 1080"
+          echo "PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
+
+      - name: Run Severoo keep script
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: '1'
+          SEVEROO_EMAIL: ${{ secrets.SEVEROO_EMAIL }}
+          SEVEROO_PASSWORD: ${{ secrets.SEVEROO_PASSWORD }}
+          NOCAP_KEY: ${{ secrets.NOCAP_KEY }}
+        run: |
+          if [ -z "$SEVEROO_EMAIL" ] || [ -z "$SEVEROO_PASSWORD" ]; then
+            echo "::error::缺少 SEVEROO_EMAIL / SEVEROO_PASSWORD secret（Settings → Secrets and variables → Actions）"
+            exit 1
+          fi
+          if [ -z "$NOCAP_KEY" ]; then
+            echo "::error::缺少 NOCAP_KEY secret（Settings → Secrets and variables → Actions）"
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/.tmp"
+          export TMPDIR="$GITHUB_WORKSPACE/.tmp"
+          echo "Using TMPDIR=$TMPDIR"
+          set -o pipefail
+          python -u severoo.py 2>&1 | tee run_output.log
+
+      - name: Upload debug artifacts
+        if: always() && env.TASK_DEBUG == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: severoo-debug-${{ github.run_number }}
+          path: |
+            artifacts/
+            run_output.log
+            sb.log
+          if-no-files-found: ignore
+          retention-days: 7
