@@ -7,19 +7,24 @@ on:
         description: '调试模式：上传运行信息工件并输出完整诊断'
         type: boolean
         default: false
+  # GitHub schedule 在该仓库经常延迟/漏触发；每次 ice2 keep 完成时作为兜底重新进入常驻轮询
+  workflow_run:
+    workflows: ["ice2 keep"]
+    types: [completed]
   schedule:
-    # 领取冷却为 1 小时且按实际领取时间计算，15 分钟一次可避免整点漂移后漏领
+    # 兜底：正常由上一轮结束时 workflow_dispatch 接力、ice2 完成事件补位
     - cron: '*/15 * * * *'
 
-# 避免定时任务与手动触发同时运行
+# 避免定时/接力/手动触发同时运行；调试运行使用独立分组以免打断常驻接力
 concurrency:
-  group: severoo-keep
+  group: severoo-keep-${{ inputs.debug == true && 'debug' || 'main' }}
   cancel-in-progress: false
 
 jobs:
   keep:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 单轮常驻轮询 5.5 小时，超时留足余量；正常结束时排队下一轮实现无缝接力
+    timeout-minutes: 355
 
     permissions:
       contents: read
@@ -96,7 +101,56 @@ jobs:
           export TMPDIR="$GITHUB_WORKSPACE/.tmp"
           echo "Using TMPDIR=$TMPDIR"
           set -o pipefail
-          python -u severoo.py 2>&1 | tee run_output.log
+          if [ "$TASK_DEBUG" = "1" ]; then
+            LOOP_SECONDS=0
+            echo "调试模式：仅运行一次"
+          else
+            # 5.5 小时常驻轮询，每 5 分钟检查一次领点/续期；结束前排队下一轮接力
+            LOOP_SECONDS=19800
+            echo "常驻轮询：最长 ${LOOP_SECONDS} 秒，每 300 秒检查一次"
+          fi
+          END_TS=$(( $(date +%s) + LOOP_SECONDS ))
+          ROUND=0
+          while true; do
+            ROUND=$((ROUND + 1))
+            echo "=== $(date -u '+%Y-%m-%d %H:%M:%S UTC') 第 ${ROUND} 轮 ==="
+            python -u severoo.py 2>&1 | tee -a run_output.log || true
+            NOW_TS=$(date +%s)
+            REMAIN=$((END_TS - NOW_TS))
+            if [ "$REMAIN" -le 0 ]; then
+              break
+            fi
+            SLEEP_FOR=$((REMAIN < 300 ? REMAIN : 300))
+            echo "⏳ 等待 ${SLEEP_FOR} 秒后进行下一轮检查..."
+            sleep "$SLEEP_FOR"
+          done
+
+      - name: Queue next run
+        if: ${{ env.TASK_DEBUG != '1' }}
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::缺少 GH_TOKEN，无法排队下一轮；将由 ice2 keep 完成事件或 schedule 兜底触发"
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            code=$(curl -sS -o /tmp/dispatch_resp.json -w '%{http_code}' \
+              -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/severoo.yml/dispatches" \
+              -d '{"ref":"main"}' || true)
+            echo "排队下一轮：HTTP ${code:-000}（第 ${attempt}/3 次）"
+            if [ "$code" = "204" ]; then
+              exit 0
+            fi
+            head -c 300 /tmp/dispatch_resp.json 2>/dev/null || true
+            echo
+            sleep 5
+          done
+          echo "::warning::排队下一轮失败（HTTP ${code:-000}），等待 ice2 keep 兜底触发"
 
       - name: Upload debug artifacts
         if: always() && env.TASK_DEBUG == '1'
