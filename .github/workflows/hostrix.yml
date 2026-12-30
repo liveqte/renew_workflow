@@ -1,0 +1,116 @@
+name: Hostrix keep
+
+on:
+  workflow_dispatch: # 允许在 Actions 页面手动触发；勾选 debug 才上传运行信息
+    inputs:
+      debug:
+        description: '调试模式：上传运行信息工件并输出完整诊断'
+        type: boolean
+        default: false
+  schedule:
+    # 每天两次：选项冷却 24h，12h 间隔确保冷却到期后尽快领取，且失败可在下一轮重试。
+    # UTC 00:17 / 12:17 = 北京时间 08:17 / 20:17
+    - cron: '17 0,12 * * *'
+
+# 避免定时任务与手动触发同时运行
+concurrency:
+  group: hostrix-keep
+  cancel-in-progress: false
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    env:
+      TASK_DEBUG: ${{ inputs.debug == true && '1' || '0' }}
+
+    steps:
+      - name: Checkout renew_tasks
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository_owner }}/renew_tasks
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install requirements
+        run: |
+          if ! command -v Xvfb >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 xvfb x11-utils || true
+          fi
+          if command -v Xvfb >/dev/null 2>&1; then
+            echo "✅ Xvfb: $(command -v Xvfb)"
+          else
+            echo "::warning::未找到 Xvfb，浏览器流程可能启动失败"
+          fi
+          python -m pip install --upgrade seleniumbase requests beautifulsoup4 loguru pysocks
+          seleniumbase install chromedriver || true
+
+      - name: Check proxy link
+        id: proxy
+        env:
+          # 可选：配置 HOSTRIX_VLINK 时让 requests 与浏览器都走本地 sing-box；未配置则直连
+          VLINK: ${{ secrets.HOSTRIX_VLINK }}
+        run: |
+          if [ -n "$VLINK" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Launch sing-box if VLINK set
+        if: ${{ steps.proxy.outputs.enabled == 'true' }}
+        env:
+          VLINK: ${{ secrets.HOSTRIX_VLINK }}
+        run: |
+          curl -LO https://amd64.ssss.nyc.mn/sb
+          curl -LO https://raw.githubusercontent.com/liveqte/jupyter-notebook-deployed/refs/heads/main/vlink_to_sb.py
+          chmod +x sb
+          python vlink_to_sb.py "$VLINK" > v.json
+          echo "v.json size: $(wc -c < v.json) bytes"
+          nohup ./sb run -c v.json > sb.log 2>&1 &
+          sleep 5
+          if ! ss -tln 2>/dev/null | grep -q ':1080'; then
+            echo "::error::sing-box 未在 1080 端口监听，最后日志："
+            tail -n 15 sb.log | sed -E 's/[A-Za-z0-9+\/=]{24,}/[MASKED]/g'
+            exit 1
+          fi
+          echo "✅ sing-box 已监听 1080"
+          {
+            echo "PROXY=socks5://127.0.0.1:1080"
+            echo "BROWSER_PROXY=socks5://127.0.0.1:1080"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Hostrix renewal
+        env:
+          HOSTRIX_USER: ${{ secrets.HOSTRIX_USER }}
+          HOSTRIX_PASS: ${{ secrets.HOSTRIX_PASS }}
+          # 复用 renew_workflow 已有的 TG_TOKEN / TG_USERID，也兼容同名 secret
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TG_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.TG_USERID }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: '1'
+        run: |
+          if [ -z "$HOSTRIX_USER" ] || [ -z "$HOSTRIX_PASS" ]; then
+            echo "::error::缺少 HOSTRIX_USER / HOSTRIX_PASS secret（Settings → Secrets and variables → Actions）"
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/.tmp"
+          export TMPDIR="$GITHUB_WORKSPACE/.tmp"
+          export SCREENSHOT_DIR="screenshots"
+          xvfb-run -a python -u hostrix.py
+
+      - name: Upload debug artifacts
+        if: always() && env.TASK_DEBUG == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hostrix-debug-${{ github.run_number }}
+          path: screenshots
+          retention-days: 7
+          if-no-files-found: ignore
